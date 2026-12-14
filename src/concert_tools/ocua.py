@@ -234,6 +234,7 @@ class _BPlistTable:
     offsets: tuple[int, ...]
     reference_size: int
     offset_table: int
+    top_object: int
 
 
 def _bplist_table(archive: bytes) -> _BPlistTable:
@@ -244,10 +245,12 @@ def _bplist_table(archive: bytes) -> _BPlistTable:
     reference_size = trailer[7]
     object_count = int.from_bytes(trailer[8:16], "big")
     offset_table = int.from_bytes(trailer[24:32], "big")
+    top_object = int.from_bytes(trailer[16:24], "big")
     if (
         not offset_size
         or not reference_size
         or object_count > len(archive)
+        or top_object >= object_count
         or offset_table > len(archive) - 32
         or offset_table + object_count * offset_size > len(archive) - 32
     ):
@@ -260,7 +263,7 @@ def _bplist_table(archive: bytes) -> _BPlistTable:
     )
     if any(offset < 8 or offset >= offset_table for offset in offsets):
         raise ConcertFormatError("Binary-plist object offset is outside the object table.")
-    return _BPlistTable(offsets, reference_size, offset_table)
+    return _BPlistTable(offsets, reference_size, offset_table, top_object)
 
 
 def _object_header(archive: bytes, offset: int, limit: int) -> tuple[int, int, int]:
@@ -330,13 +333,111 @@ def _object_references(archive: bytes, table: _BPlistTable) -> dict[int, list[tu
     return result
 
 
-def rewrite_bplist_integer_objects(archive: bytes, replacements: dict[int, int]) -> bytes:
-    """Change mapping integers only when every object reference is mapping-owned."""
+def _container_reference_ids(
+    archive: bytes,
+    table: _BPlistTable,
+    payload: int,
+    count: int,
+) -> list[int]:
+    end = payload + count * table.reference_size
+    if end > table.offset_table:
+        raise ConcertFormatError("Binary-plist reference collection is truncated.")
+    result = []
+    for index in range(count):
+        start = payload + index * table.reference_size
+        reference = int.from_bytes(archive[start : start + table.reference_size], "big")
+        if reference >= len(table.offsets):
+            raise ConcertFormatError("Binary-plist reference points outside the object table.")
+        result.append(reference)
+    return result
+
+
+def _dictionary_reference_ids(
+    archive: bytes,
+    table: _BPlistTable,
+    object_id: int,
+) -> dict[str, int]:
+    object_type, count, payload = _object_header(
+        archive,
+        table.offsets[object_id],
+        table.offset_table,
+    )
+    if object_type != 13:
+        raise ConcertFormatError("Binary-plist object is not a dictionary.")
+    keys = _container_reference_ids(archive, table, payload, count)
+    values = _container_reference_ids(
+        archive,
+        table,
+        payload + count * table.reference_size,
+        count,
+    )
+    result: dict[str, int] = {}
+    for key_id, value_id in zip(keys, values, strict=True):
+        key = _string_object(archive, table, key_id)
+        if key is not None:
+            result[key] = value_id
+    return result
+
+
+def rewrite_keyed_archive_integer_object(
+    archive: bytes,
+    keyed_object_index: int,
+    old_value: int,
+    new_value: int,
+) -> bytes:
+    """Rewrite one integer in an NSKeyedArchive `$objects` table without reserializing."""
+    if any(
+        not isinstance(value, int) or isinstance(value, bool) or value < 0
+        for value in (keyed_object_index, old_value, new_value)
+    ):
+        raise ValueError("Object index and integer values must be non-negative integers.")
+    table = _bplist_table(archive)
+    root = _dictionary_reference_ids(archive, table, table.top_object)
+    objects_id = root.get("$objects")
+    if objects_id is None:
+        raise ConcertFormatError("Keyed archive has no binary-plist $objects table.")
+    object_type, count, payload = _object_header(
+        archive,
+        table.offsets[objects_id],
+        table.offset_table,
+    )
+    if object_type != 10 or keyed_object_index >= count:
+        raise ConcertFormatError("Keyed archive $objects table is invalid.")
+    items = _container_reference_ids(archive, table, payload, count)
+    integer_id = items[keyed_object_index]
+    offset = table.offsets[integer_id]
+    marker = archive[offset]
+    if marker >> 4 != 1:
+        raise ConcertFormatError("Selected keyed-archive object is not an integer.")
+    size = 1 << (marker & 0x0F)
+    existing = int.from_bytes(archive[offset + 1 : offset + 1 + size], "big")
+    if existing != old_value:
+        raise ConcertFormatError(
+            f"Selected keyed-archive integer is {existing}; expected {old_value}."
+        )
+    owners = _object_references(archive, table).get(integer_id, [])
+    if owners != [("collection", None)]:
+        raise ConcertFormatError("Selected keyed-archive integer is shared; refusing an unsafe edit.")
+    if new_value >= 1 << (size * 8):
+        raise ConcertFormatError(f"Replacement {new_value} does not fit the existing integer object.")
+    revised = bytearray(archive)
+    revised[offset + 1 : offset + 1 + size] = new_value.to_bytes(size, "big")
+    return bytes(revised)
+
+
+def rewrite_bplist_integer_values_for_key(
+    archive: bytes,
+    key: str,
+    replacements: dict[int, int],
+) -> bytes:
+    """Rewrite keyed-archive integers in place when owned only by one dictionary key."""
+    if not key:
+        raise ValueError("Dictionary key must not be empty.")
     if any(
         not isinstance(old, int) or isinstance(old, bool) or not isinstance(new, int) or isinstance(new, bool)
         for old, new in replacements.items()
     ):
-        raise ConcertFormatError("Instance-ID replacements must contain integers.")
+        raise ConcertFormatError("Binary-plist replacements must contain integers.")
     table = _bplist_table(archive)
     references = _object_references(archive, table)
     revised = bytearray(archive)
@@ -352,18 +453,28 @@ def rewrite_bplist_integer_objects(archive: bytes, replacements: dict[int, int])
         if old_value not in replacements:
             continue
         owners = references.get(object_id, [])
-        if not owners or any(owner != ("dictionary-value", "kGInstIDKey") for owner in owners):
+        if not owners or any(owner != ("dictionary-value", key) for owner in owners):
+            if key == "kGInstIDKey":
+                raise ConcertFormatError(
+                    f"Instance-ID integer {old_value} is shared with a non-mapping object; "
+                    "refusing an unsafe edit."
+                )
             raise ConcertFormatError(
-                f"Instance-ID integer {old_value} is shared with a non-mapping object; refusing an unsafe edit."
+                f"Integer {old_value} is shared with an object not owned by {key!r}; refusing an unsafe edit."
             )
         new_value = replacements[old_value]
         if new_value < 0 or new_value >= 1 << (size * 8):
-            raise ConcertFormatError(f"Instance ID {new_value} does not fit the existing integer object.")
+            raise ConcertFormatError(f"Replacement {new_value} does not fit the existing integer object.")
         revised[offset + 1 : offset + 1 + size] = new_value.to_bytes(size, "big")
         found[old_value] += 1
     if any(count < 1 for count in found.values()):
-        raise ConcertFormatError(f"Could not locate every instance-ID object: {found}")
+        raise ConcertFormatError(f"Could not locate every {key!r} integer object: {found}")
     return bytes(revised)
+
+
+def rewrite_bplist_integer_objects(archive: bytes, replacements: dict[int, int]) -> bytes:
+    """Change mapping instance IDs without reserializing their keyed archive."""
+    return rewrite_bplist_integer_values_for_key(archive, "kGInstIDKey", replacements)
 
 
 def find_mapping_targets(data: bytes) -> list[int] | None:

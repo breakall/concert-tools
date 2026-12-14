@@ -51,6 +51,7 @@ concert-tools channel-strips "Patch.patch" --json
 concert-tools plugins "Piano Layer.cst" --json
 concert-tools parameters "Piano Layer.cst" --plugin 2 --json
 concert-tools mappings "Piano.patch" --json
+concert-tools copy-mapping "Piano.patch" --from-control "Knob 1" --to-control "Knob 2" --parameter-index 30
 concert-tools parameter-metadata "Channel EQ" --json
 concert-tools compose \
   "Piano Position 1.patch" \
@@ -75,6 +76,9 @@ The enumeration commands are intentionally independent and return only one immed
 - `plugins` accepts one `.cst` channel-strip setting.
 - `parameters` accepts one `.cst` and the one-based plugin index returned by `plugins`.
 - `mappings` accepts one `.patch` and returns one entry for each mapping owned by its screen controls.
+- `copy-mapping` copies one caller-selected screen-control mapping to another identity and can retarget its plug-in
+  parameter ID with a byte-preserving edit. Parameter IDs are opaque values that must come from a real mapping for the
+  same plug-in parameter model; this command never infers IDs or product-specific controls.
 
 Mapping enumeration preserves each control's identity and mapping order while reporting the mapping class, target
 channel-strip instance ID and name, plug-in slot, parameter index, saved value, range, and discrete or momentary
@@ -98,6 +102,62 @@ For Audio Unit property-list states, parameter enumeration instantiates only the
 Swift helper process, applies its state, and reports the parameter tree's stable address, identifier, key path, name,
 current value, range, unit, flags, and display string. Unsupported or malformed states fail explicitly; the command
 never assigns guessed semantic names to raw byte offsets.
+
+## Check a show before editing
+
+```zsh
+concert-tools doctor Performance.concert
+concert-tools validate Performance.concert --text-control 'Large Text=96' --json
+concert-tools controls Performance.concert --json
+concert-tools validate-mappings Piano.patch --json
+concert-tools diff Before.concert After.concert --ignore-ids
+concert-tools diff Piano.patch Revised.patch --json
+```
+
+`doctor` counts listed patches, channel records, recognized plugins and readable mappings. It combines validation
+with layout and Audio Unit diagnostics. When component codes are available it checks the local `auval -a` listing
+once. Use `--no-au-check` for an offline bundle-only report. Missing components, unrecognized slots and controls
+without patch mappings are warnings. A control may be intentionally unused or mapped at another level.
+A listed component may still fail to load. Parameter IDs remain opaque.
+
+`validate`, `validate-mappings` and `doctor` accept repeated `--text-control 'NAME=SIZE'` options to compare named
+display controls with a unique embedded copy at the specified font size in each patch. Without explicit pairs,
+a mismatch between equally sized groups of text values produces a warning. Diagnostics support `--json` and
+exit with 1 for errors, 0 for success or warnings alone, and 2 for command failures.
+
+`diff` matches patch nodes and channel settings by filename. A rename appears as removal and addition.
+It reports patch order, layout controls, text, channel fields, plugins and mapping coordinates. Binary fingerprints
+flag other setting changes without decoding arbitrary plugin state. `--ignore-ids` normalizes recognized
+channel UUIDs and instance IDs while retaining mapping destinations by filename. JSON paths are arrays of keys.
+Summary counts refer to change records. A completed comparison returns 0 even when differences exist.
+
+## Edit screen-control mappings
+
+Close the concert in MainStage. Work on a copy and use the names reported by `controls` and `mappings`.
+These examples use independent input patches.
+
+```zsh
+concert-tools copy-mapping Piano.patch --from-control 'Knob 1' --to-control 'Knob 2' --dry-run
+concert-tools copy-mapping Piano.patch --from-control 'Knob 1' --to-control 'Knob 2' --backup Original.patch
+concert-tools retarget-mapping Pad.patch --control 'Knob 1' --target-instance-id 12 --plugin-slot 14
+concert-tools remove-mapping Organ.patch --control 'Knob 2' --dry-run
+concert-tools install-mapping Lead.patch --control 'Knob 3' --template Mapping.bplist \
+  --target-instance-id 20 --plugin-slot 12 --dry-run
+```
+
+Mapping commands operate on all mappings owned by one control. Removing mappings leaves the workspace control
+intact. Copy and install require `--replace` to overwrite a different existing destination. Installation takes
+a raw per-control keyed archive from the mapping store. Use `--parameter-index` only with a known compatible
+parameter ID. An instance change requires one source channel. Slot and parameter changes require an unambiguous
+shared value for each requested field. A patch edit cannot confirm that the control exists in a separate concert
+layout. Run `doctor` on the complete concert afterward.
+
+All four commands stage a sibling copy, synchronize the recognized embedded host and validate the patch before
+publishing with an atomic directory exchange. `--dry-run` runs the checks and discards the copy. `--backup PATH`
+saves the original at a new path outside the edited bundle, with an existing parent. Dry runs skip backup creation.
+Allow space for the full staged copy and any backup. Unsupported exchange operations fail without an in-place
+fallback. Keep other writers closed while editing. The same options are available as `dry_run=True` and
+`backup=Path(...)` on mapping functions, `rewrite_patch_text` and `install_layout_controls`.
 
 ## Library
 
@@ -132,7 +192,7 @@ Concert, patch, and channel-strip files are ignored by Git. Do not commit commer
 
 ## Status
 
-Alpha. The transformations have been exercised on real concert bundles and validated in MainStage, but the format is private and broader compatibility is not yet known.
+Alpha. The new transactional edits, mapping synchronization and diagnostics were tested with synthetic bundles. Verify edited copies in MainStage before performance use.
 
 MainStage is a trademark of Apple Inc. This project is unofficial and is not affiliated with or endorsed by Apple.
 

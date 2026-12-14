@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 from .catalog import scan_patch_bundles
+from .comparison import diff_bundles
 from .composition import compose_patch
 from .concert import inspect_concert
 from .enumeration import (
@@ -17,10 +20,18 @@ from .enumeration import (
     enumerate_plugins,
 )
 from .errors import ConcertFormatError
+from .health import doctor
+from .layout import enumerate_layout_controls
 from .manifest import inspect_patch_manifest
-from .mappings import enumerate_screen_control_mappings
+from .mappings import (
+    copy_screen_control_mapping,
+    enumerate_screen_control_mappings,
+    install_screen_control_mapping,
+    remove_screen_control_mapping,
+    retarget_screen_control_mapping,
+)
 from .parameter_metadata import discover_parameter_metadata
-from .validation import validate_concert
+from .validation import validate_concert, validate_patch
 
 
 def parser() -> argparse.ArgumentParser:
@@ -34,7 +45,28 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument("--json", action="store_true", dest="as_json")
 
     validate = commands.add_parser("validate", help="Check UUIDs, instance IDs, mappings, and display text")
-    validate.add_argument("concert", type=Path)
+    check = commands.add_parser("validate-mappings", help="Validate one patch and its mapping graph")
+    health = commands.add_parser("doctor", help="Report concert health and component availability")
+    health.add_argument("--no-au-check", action="store_true", help="Skip the local auval inventory")
+    for command in (validate, check, health):
+        command.add_argument("path", type=Path, metavar="patch" if command is check else "concert")
+        command.add_argument("--json", action="store_true", dest="as_json")
+        command.add_argument(
+            "--text-control",
+            action="append",
+            default=[],
+            metavar="NAME=SIZE",
+            help="Compare a text control with its embedded font size (repeatable)",
+        )
+
+    controls = commands.add_parser("controls", help="List workspace screen controls")
+    controls.add_argument("concert", type=Path)
+    controls.add_argument("--json", action="store_true", dest="as_json")
+    diff = commands.add_parser("diff", help="Compare two concerts or two patches")
+    diff.add_argument("before", type=Path)
+    diff.add_argument("after", type=Path)
+    diff.add_argument("--ignore-ids", action="store_true", help="Normalize channel UUIDs and instance IDs")
+    diff.add_argument("--json", action="store_true", dest="as_json")
 
     catalog = commands.add_parser("catalog", help="Discover patch bundles without vendor assumptions")
     catalog.add_argument("root", type=Path)
@@ -101,6 +133,29 @@ def parser() -> argparse.ArgumentParser:
     mappings.add_argument("patch", type=Path)
     mappings.add_argument("--json", action="store_true", dest="as_json")
 
+    copy_mapping = commands.add_parser(
+        "copy-mapping",
+        help="Copy one screen control's mappings to another control",
+    )
+    copy_mapping.add_argument("--from-control", required=True, dest="source_control")
+    copy_mapping.add_argument("--to-control", required=True, dest="target_control")
+    remove = commands.add_parser("remove-mapping", help="Remove all mappings on a control")
+    retarget = commands.add_parser("retarget-mapping", help="Change a control's mapping destinations")
+    install = commands.add_parser("install-mapping", help="Install a mapping archive on a control")
+    install.add_argument("--template", type=Path, required=True, help="Raw keyed mapping archive")
+    for command in (copy_mapping, remove, retarget, install):
+        command.add_argument("patch", type=Path)
+        command.add_argument("--dry-run", action="store_true", help="Verify edits without publishing")
+        command.add_argument("--backup", type=Path, help="Save the original to a new bundle path")
+        if command is not copy_mapping:
+            command.add_argument("--control", required=True)
+        if command is not remove:
+            command.add_argument("--parameter-index", type=int)
+            command.add_argument("--plugin-slot", type=int, required=command is install)
+            command.add_argument("--target-instance-id", type=int, required=command is install)
+        if command in (copy_mapping, install):
+            command.add_argument("--replace", action="store_true")
+
     return result
 
 
@@ -141,14 +196,54 @@ def _inspect(path: Path, as_json: bool) -> int:
     return 1 if info.issues else 0
 
 
-def _validate(path: Path) -> int:
-    issues = validate_concert(path)
-    if not issues:
-        print(f"OK: {path}")
-        return 0
-    for issue in issues:
-        print(f"{issue.severity.upper()}: {issue.location}: {issue.message}")
-    return 1 if any(issue.severity == "error" for issue in issues) else 0
+def _diagnostics(args: argparse.Namespace) -> int:
+    text_controls = {}
+    for pair in args.text_control:
+        name, _, size = pair.rpartition("=")
+        if not name or name in text_controls or not math.isfinite(float(size)) or float(size) <= 0:
+            raise ValueError("Use a unique --text-control NAME=SIZE with a positive font size.")
+        text_controls[name] = float(size)
+    if args.command == "doctor":
+        report = doctor(
+            args.path, text_controls=text_controls or None, check_audio_units=not args.no_au_check
+        )
+        issues = report.issues
+        payload = report.as_dict()
+        if not args.as_json:
+            print(
+                f"{report.patches} patches, {report.channels} channels, {report.plugins} plugins, "
+                f"{report.mappings} mappings. Audio Units: {report.audio_units}."
+            )
+            print(f"{report.errors} errors, {payload['warnings']} warnings")
+    else:
+        validate = validate_patch if args.command == "validate-mappings" else validate_concert
+        issues = validate(args.path, text_controls=text_controls or None)
+        payload = {"path": str(args.path), "issues": [asdict(issue) for issue in issues]}
+    if args.as_json:
+        print(json.dumps(payload, indent=2))
+    elif not issues:
+        print(f"OK: {args.path}")
+    else:
+        for issue in issues:
+            print(f"{issue.severity.upper()}: {issue.location}: {issue.message}")
+    return int(any(issue.severity == "error" for issue in issues))
+
+
+def _diff(args: argparse.Namespace) -> int:
+    changes = diff_bundles(args.before, args.after, ignore_ids=args.ignore_ids)
+    counts = {kind: sum(c.kind == kind for c in changes) for kind in ("added", "removed", "modified")}
+    if args.as_json:
+        print(json.dumps({"summary": counts, "changes": [c.as_dict() for c in changes]}, indent=2))
+    else:
+        for change in changes:
+            detail = ""
+            if change.kind == "modified":
+                detail = f": {change.before!r} -> {change.after!r}"
+                if str(change.before).startswith("sha256:"):
+                    detail = " (binary content changed)"
+            print(f"{change.kind.upper()} {' / '.join(change.path)}{detail}")
+        print(", ".join(f"{value} {key}" for key, value in counts.items()))
+    return 0
 
 
 def _catalog(args: argparse.Namespace) -> int:
@@ -262,13 +357,55 @@ def _mappings(args: argparse.Namespace) -> int:
     return 0
 
 
+def _edit(args: argparse.Namespace) -> int:
+    options = {"dry_run": args.dry_run, "backup": args.backup}
+    if args.command != "remove-mapping":
+        options.update(
+            target_instance_id=args.target_instance_id,
+            plugin_slot=args.plugin_slot,
+            parameter_index=args.parameter_index,
+        )
+    if args.command == "copy-mapping":
+        changed = copy_screen_control_mapping(
+            args.patch, args.source_control, args.target_control, replace=args.replace, **options
+        )
+        message = f"Copied {args.source_control!r} to {args.target_control!r}"
+        if args.parameter_index is not None:
+            message += f" and retargeted {changed} plug-in mapping(s)"
+    elif args.command == "remove-mapping":
+        remove_screen_control_mapping(args.patch, args.control, **options)
+        message = f"Removed mappings for {args.control!r}"
+    elif args.command == "install-mapping":
+        install_screen_control_mapping(
+            args.patch, args.template.read_bytes(), args.control, replace=args.replace, **options
+        )
+        message = f"Installed mapping for {args.control!r}"
+    else:
+        retarget_screen_control_mapping(args.patch, args.control, **options)
+        message = f"Retargeted mappings for {args.control!r}"
+    print(("Dry run (no files changed): " if args.dry_run else "") + message + ".")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         if args.command == "inspect":
             return _inspect(args.concert, args.as_json)
-        if args.command == "validate":
-            return _validate(args.concert)
+        if args.command in {"validate", "validate-mappings", "doctor"}:
+            return _diagnostics(args)
+        if args.command == "diff":
+            return _diff(args)
+        if args.command == "controls":
+            controls = enumerate_layout_controls(args.concert)
+            if args.as_json:
+                print(json.dumps([c.as_dict() for c in controls], indent=2))
+            else:
+                for c in controls:
+                    print(
+                        f"{c.identity} — {c.object_name or c.control_name or c.control_class} ({c.x}, {c.y})"
+                    )
+            return 0
         if args.command == "catalog":
             return _catalog(args)
         if args.command == "compose":
@@ -285,6 +422,8 @@ def main(argv: list[str] | None = None) -> int:
             return _parameter_metadata(args)
         if args.command == "mappings":
             return _mappings(args)
+        if args.command.endswith("-mapping"):
+            return _edit(args)
     except (ConcertFormatError, OSError, TypeError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 2

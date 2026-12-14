@@ -108,3 +108,23 @@ LogicFiles and keeps its MainStage-specific graph transformations narrowly scope
 ## Filesystem safety
 
 Names read from bundle plists are treated as untrusted metadata. Patch nodes and channel-strip settings must be single-component relative names with the expected suffix. Absolute paths, traversal components, and symlinks are rejected before copying, reading, writing, or deleting files.
+
+## Mapping edits and verification
+
+These additions were exercised with synthetic fixtures. No additional MainStage release was verified.
+The byte-preserving instance rewrite described above applies to cloning. Adding and deleting controls
+changes the graph shape and requires rebuilding the indexed mapping dictionary and updating its associated
+`IdentityIndexLookup`. The editor checks the relationship before and after rebuilding. Each control has
+one index, and its ordered destinations must agree on channel, slot and parameter across the two archives.
+Deleting the final mapping leaves an empty dictionary and lookup. A layout control may still exist.
+
+For a flat embedded object table containing only direct channel targets, the only comparable property is the
+number of references to each channel. The editor checks those counts when an outer store is populated and
+regenerates the target list from the revised store. A first installation into an empty store replaces the flat
+list. Missing, ambiguous and unsupported hosts stop editing. An empty plugin inventory cannot establish slot
+availability. Validation reports an unresolved slot as a warning in that case.
+
+Staging uses a private directory on the destination volume. Text and layout edits verify the edited values
+before publication. Mapping edits additionally run patch validation. Backup publication and bundle exchange
+are separate operations, so a backup may remain after a failed exchange. The original stays in place if the
+exchange fails. A filesystem metadata check helps detect concurrent writes but does not lock MainStage.

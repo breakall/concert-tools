@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import plistlib
-import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -15,7 +14,7 @@ from .archives import (
     rewrite_attributed_plain_text,
     rewrite_mapping_store,
 )
-from .bundle import confined_child, reject_symlink_tree
+from .bundle import confined_child
 from .errors import ConcertFormatError
 from .ocua import (
     find_mapping_targets,
@@ -24,6 +23,7 @@ from .ocua import (
     rewrite_mapping_targets,
     rewrite_sized_layout_text,
 )
+from .transactions import edit_bundle, stage_clone
 
 
 @dataclass(frozen=True)
@@ -84,8 +84,17 @@ def rewrite_patch_text(
     value: str,
     *,
     embedded_font_size: float | None = None,
+    dry_run: bool = False,
+    backup: Path | None = None,
 ) -> None:
-    """Rewrite one caller-selected text control and its optional embedded layout copy."""
+    """Stage, verify and publish a text control and its optional embedded layout copy."""
+    with edit_bundle(path, dry_run=dry_run, backup=backup) as staged:
+        _rewrite_patch_text(staged, control, value, embedded_font_size)
+        if read_patch_text(staged, control) != value:
+            raise ConcertFormatError("Staged patch text did not match the requested value.")
+
+
+def _rewrite_patch_text(path: Path, control: str, value: str, embedded_font_size: float | None) -> None:
     data = load_patch_data(path)
     try:
         ui_data = data["patch"]["engineNode"]["uiPluginDataDict"]
@@ -125,6 +134,10 @@ def rewrite_patch_text(
         )
     for setting_path, setting in revised_settings.items():
         setting_path.write_bytes(setting)
+        if embedded_font_size is not None:
+            texts = read_sized_layout_text(setting_path.read_bytes(), (embedded_font_size,))
+            if texts.get(embedded_font_size) != value:
+                raise ConcertFormatError("Staged embedded text did not match the requested value.")
     with (path / "data.plist").open("wb") as handle:
         plistlib.dump(data, handle, fmt=plistlib.FMT_BINARY, sort_keys=False)
 
@@ -145,12 +158,8 @@ def clone_patch(
     selected: bool = False,
 ) -> PatchInfo:
     """Clone a patch and rewrite its graph identities without template policy."""
-    if destination.exists():
-        raise FileExistsError(f"Refusing to overwrite {destination}")
-    reject_symlink_tree(source, kind="source patch")
-    try:
-        shutil.copytree(source, destination)
-        data = load_patch_data(destination)
+    with stage_clone(source, destination) as staged:
+        data = load_patch_data(staged)
         patch = data["patch"]
         engine = patch["engineNode"]
         channels = data["channels"]
@@ -188,7 +197,7 @@ def clone_patch(
         mapping_settings = 0
         for channel, assigned in zip(channels, instance_ids, strict=True):
             setting_path = confined_child(
-                destination, channel.get("Filename"), suffix=".cst", kind="channel-strip setting"
+                staged, channel.get("Filename"), suffix=".cst", kind="channel-strip setting"
             )
             if not setting_path.is_file():
                 raise ConcertFormatError(f"Missing channel-strip setting {setting_path.name!r}.")
@@ -211,9 +220,7 @@ def clone_patch(
 
         patch["selected"] = selected
         engine["name"] = name
-        with (destination / "data.plist").open("wb") as handle:
+        with (staged / "data.plist").open("wb") as handle:
             plistlib.dump(data, handle, fmt=plistlib.FMT_BINARY, sort_keys=False)
-    except Exception:
-        shutil.rmtree(destination, ignore_errors=True)
-        raise
-    return inspect_patch(destination)
+        result = inspect_patch(staged)
+    return PatchInfo(path=destination, name=result.name, channels=result.channels)
