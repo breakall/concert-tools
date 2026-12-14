@@ -55,9 +55,13 @@ def _snapshot(path: Path) -> dict[Path, tuple[int, int, int, int]]:
 
 def _copy(source: Path, target: Path) -> None:
     if sys.platform == "darwin":
-        # Preserve resource forks, extended attributes and ACLs on MainStage files.
+        # A write to an APFS clone can bump the source ctime after a delay.
+        # Keep the strict snapshot check and copy independently, including forks and ACLs.
         result = subprocess.run(
-            ["/usr/bin/ditto", source, target], capture_output=True, text=True, check=False
+            ["/usr/bin/ditto", "--noclone", source, target],
+            capture_output=True,
+            text=True,
+            check=False,
         )
         if result.returncode:
             raise OSError(f"Could not stage {source}: {result.stderr.strip()}")

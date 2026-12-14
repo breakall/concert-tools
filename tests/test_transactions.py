@@ -141,3 +141,42 @@ def test_layout_dry_run_and_backup(tmp_path: Path) -> None:
     added = install_layout_controls(concert, template, ["New"], identity_prefix="Extra", backup=backup)
     assert enumerate_layout_controls(backup) == before
     assert enumerate_layout_controls(concert)[1].identity == added[0]
+
+
+def test_mac_staging_disables_copy_on_write_clones(template: Path, tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from concert_tools import transactions
+
+    calls = []
+
+    def capture_copy(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0)
+
+    target = tmp_path / "Stage.patch"
+    monkeypatch.setattr(transactions, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(transactions.subprocess, "run", capture_copy)
+    transactions._copy(template, target)
+    assert calls == [["/usr/bin/ditto", "--noclone", template, target]]
+
+
+def test_clone_rejects_source_change_before_publication(template: Path, tmp_path: Path) -> None:
+    destination = tmp_path / "Clone.patch"
+    with pytest.raises(ConcertFormatError, match="changed during cloning"), stage_clone(template, destination):
+        (template / "Layer 1.cst").write_bytes(b"concurrent edit")
+    assert not destination.exists()
+
+
+def test_clone_clears_embedded_text_independently(template: Path, tmp_path: Path) -> None:
+    from concert_tools.ocua import read_sized_layout_text, rewrite_sized_layout_text
+
+    destination = tmp_path / "Cleared.patch"
+    original = _contents(template)
+    with stage_clone(template, destination) as staged:
+        setting = staged / "Layer 1.cst"
+        setting.write_bytes(rewrite_sized_layout_text(setting.read_bytes(), {48.0: ("Template note", "")}))
+        assert _contents(template) == original
+    assert _contents(template) == original
+    result = (destination / "Layer 1.cst").read_bytes()
+    assert read_sized_layout_text(result, (48.0, 96.0)) == {48.0: "", 96.0: "D"}
