@@ -128,3 +128,12 @@ Staging uses a private directory on the destination volume. Text and layout edit
 before publication. Mapping edits additionally run patch validation. Backup publication and bundle exchange
 are separate operations, so a backup may remain after a failed exchange. The original stays in place if the
 exchange fails. A filesystem metadata check helps detect concurrent writes but does not lock MainStage.
+
+## Named workspace text
+
+Local MainStage concerts saved in November and December 2026 contain a
+`kLgControlLabelLookupKey` dictionary in the channel metadata archive. The application
+version was not recorded. Resolve each screen identity's `text` entry and its `NSString`
+reference independently of the strip filename and other controls' fonts. Empty strings
+can be shared with formatting metadata. Detach a shared string before changing its value.
+The named writer requires one matching label and checks both copies after writing.

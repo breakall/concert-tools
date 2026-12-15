@@ -4,6 +4,7 @@ from .catalog import scan_patch_bundles
 from .comparison import Change, diff_bundles
 from .composition import compose_patch
 from .concert import ConcertInfo, InspectionIssue, inspect_concert, load_concert_data
+from .display import read_embedded_text, synchronize_patch_text
 from .enumeration import (
     ChannelStripEntry,
     PatchEntry,
@@ -80,11 +81,13 @@ __all__ = [
     "install_screen_control_mapping",
     "load_concert_data",
     "load_parameter_metadata",
+    "read_embedded_text",
     "read_patch_text",
     "remove_screen_control_mapping",
     "retarget_screen_control_mapping",
     "rewrite_patch_text",
     "scan_patch_bundles",
+    "synchronize_patch_text",
     "validate_concert",
     "validate_patch",
 ]
